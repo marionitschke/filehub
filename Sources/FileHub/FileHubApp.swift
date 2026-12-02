@@ -74,6 +74,9 @@ struct FileCommands: View {
         Button("Auswahl hochladen") { model.uploadSelection() }
             .keyboardShortcut("u")
             .disabled(!model.canTransfer || model.localSelection.isEmpty)
+        Button("Nur Änderungen hochladen") { model.uploadChangesSelection() }
+            .keyboardShortcut("u", modifiers: [.command, .shift])
+            .disabled(!model.canTransfer || model.localSelection.isEmpty)
         Button("Auswahl herunterladen") { model.downloadSelection() }
             .keyboardShortcut("d")
             .disabled(!model.canTransfer || model.remoteSelection.isEmpty)

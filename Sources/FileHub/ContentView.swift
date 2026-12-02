@@ -227,6 +227,14 @@ struct LocalPane: View {
                     .secondaryAction()
                 Spacer()
                 Button {
+                    model.uploadChangesSelection()
+                } label: {
+                    Label("Nur Änderungen", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .secondaryAction()
+                .disabled(!model.canTransfer || model.localSelection.isEmpty)
+                .help("Nur neue und geänderte Dateien der Auswahl hochladen, Unverändertes bleibt auf dem Server (⇧⌘U)")
+                Button {
                     model.uploadSelection()
                 } label: {
                     Label("Hochladen", systemImage: "arrow.right.circle.fill")
@@ -496,6 +504,8 @@ enum FileMenus {
         return [
             single?.isDirectory == true ? FileMenuItem(title: "Öffnen", symbol: "folder") { model.openLocal(rows[0]) } : nil,
             FileMenuItem(title: "Nach \(target) hochladen", symbol: "arrow.up.circle", enabled: model.canTransfer) { model.uploadSelection() },
+            FileMenuItem(title: "Nur Änderungen nach \(target) hochladen", symbol: "arrow.triangle.2.circlepath",
+                         enabled: model.canTransfer) { model.uploadChangesSelection() },
             nil,
             FileMenuItem(title: "Im Finder zeigen", symbol: "macwindow") { model.revealLocal() },
             FileMenuItem(title: "Pfad kopieren", symbol: "doc.on.doc") { model.copyPaths(.local) },

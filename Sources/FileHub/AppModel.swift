@@ -759,33 +759,64 @@ final class AppModel {
         upload(selectedLocal.map { URL(fileURLWithPath: $0.id) })
     }
 
-    func upload(_ urls: [URL], into folder: String? = nil) {
-        guard let client, let server = connectedServer, canTransfer, !urls.isEmpty else { return }
-        let target = RemotePath.normalize(folder ?? remotePath)
-        Task { await runUpload(urls, target: target, client: client, server: server) }
+    /// Only files that are new or changed compared with the server ("Nur Änderungen hochladen").
+    func uploadChangesSelection() {
+        upload(selectedLocal.map { URL(fileURLWithPath: $0.id) }, onlyChanges: true)
     }
 
-    private func runUpload(_ urls: [URL], target: String, client: RemoteClient, server: ServerProfile) async {
+    func upload(_ urls: [URL], into folder: String? = nil, onlyChanges: Bool = false) {
+        guard let client, let server = connectedServer, canTransfer, !urls.isEmpty else { return }
+        let target = RemotePath.normalize(folder ?? remotePath)
+        Task { await runUpload(urls, target: target, client: client, server: server, onlyChanges: onlyChanges) }
+    }
+
+    private func runUpload(_ urls: [URL], target: String, client: RemoteClient, server: ServerProfile, onlyChanges: Bool) async {
         do {
-            let cancel = startJob("Hochladen vorbereiten …")
+            let cancel = startJob(onlyChanges ? "Änderungen suchen …" : "Hochladen vorbereiten …")
             defer { endJob() }
             do {
-                let plan = try await Self.background {
+                let full = try await Self.background {
                     UploadPlan.build(items: urls, into: target, neverUpload: server.neverUploadPatterns,
                                      uploadLast: server.uploadLastPatterns, replace: server.replacePatterns)
                 }
-                let skipped = plan.skippedSummary
-                guard !plan.files.isEmpty || !plan.directories.isEmpty else {
+                let skipped = full.skippedSummary
+                guard !full.files.isEmpty || !full.directories.isEmpty else {
                     notice = Notice(title: "Nichts hochzuladen",
                                     message: (["Die Auswahl enthält nur Dateien, die FileHub nie überträgt."] + skipped).joined(separator: "\n"))
                     return
                 }
-                job?.detail = "Ziel prüfen …"
-                let dist = try await perform(cancel) { try Transfers.oldVersions(plan, client: client, cancel: $0) }
-                let summary = "\(Fmt.count(plan.files.count, "Datei", "Dateien")) (\(Fmt.size(plan.totalBytes)))"
-                // Replace rules apply without confirmation (per-connection rule, logged).
-                record("Hochladen nach \(target): \(summary)" + (skipped.isEmpty ? "" : "; " + skipped.joined(separator: ", ")))
-                job = Job(title: "Hochladen nach \(RemotePath.name(target))", total: plan.files.count, sizes: plan.files.map(\.size))
+                let plan: UploadPlan
+                let dist: [RemoteTree]
+                var index: Sync.RemoteIndex?
+                if onlyChanges {
+                    job?.detail = "Mit dem Server vergleichen …"
+                    let records = try await Self.background { UploadRecords.load(server) }
+                    let scanned = try await perform(cancel) { try Sync.scan(full, target: target, client: client, cancel: $0) }
+                    let outcome = Sync.compare(full, with: scanned, records: records)
+                    index = scanned
+                    record("Nur Änderungen nach \(target): \(outcome.summary)" + (skipped.isEmpty ? "" : "; " + skipped.joined(separator: ", ")))
+                    for folder in scanned.unreadable {
+                        record("Nicht lesbar, daher alles darin hochgeladen: \(folder)")
+                    }
+                    for root in outcome.keptRoots {
+                        record("Unverändert, nicht ersetzt: \(root)")
+                    }
+                    guard !outcome.isEmpty else {
+                        record("Alles aktuell – nichts hochgeladen.")
+                        return
+                    }
+                    plan = outcome.plan
+                    dist = outcome.replacing
+                } else {
+                    job?.detail = "Ziel prüfen …"
+                    plan = full
+                    dist = try await perform(cancel) { try Transfers.oldVersions(full, client: client, cancel: $0) }
+                    let summary = "\(Fmt.count(plan.files.count, "Datei", "Dateien")) (\(Fmt.size(plan.totalBytes)))"
+                    // Replace rules apply without confirmation (per-connection rule, logged).
+                    record("Hochladen nach \(target): \(summary)" + (skipped.isEmpty ? "" : "; " + skipped.joined(separator: ", ")))
+                }
+                job = Job(title: "\(onlyChanges ? "Änderungen hochladen" : "Hochladen") nach \(RemotePath.name(target))",
+                          total: plan.files.count, sizes: plan.files.map(\.size))
                 let labels = plan.files.map { Job.label($0.remote, in: target, size: $0.size) }
                 let report = try await perform(cancel) { [weak self] cancel in
                     try Transfers.upload(plan, replacing: dist, client: client, cancel: cancel) { step in
@@ -801,6 +832,15 @@ final class AppModel {
                     record("Vorher gelöscht: \(tree.root) (\(Fmt.count(tree.files.count, "Datei", "Dateien")))")
                 }
                 record("Hochgeladen: \(Fmt.count(report.uploaded, "Datei", "Dateien")) (\(Fmt.size(report.bytes))) nach \(target).")
+                // Remembered for the next "Nur Änderungen hochladen"; without it, that compares dates.
+                let uploaded = plan.files, replaced = report.replaced, scanned = index
+                do {
+                    try await Self.background {
+                        try UploadRecords.update(server, uploaded: uploaded, replaced: replaced, index: scanned)
+                    }
+                } catch {
+                    record("Upload-Gedächtnis nicht gespeichert: \(error.localizedDescription)", error: true)
+                }
             } catch {
                 fail(error, action: "Hochladen")
             }
@@ -1024,6 +1064,7 @@ final class AppModel {
         do {
             try ServerStore.save(remaining)
             try? Keychain.setPassword(nil, for: server.id)
+            UploadRecords.forget(server.id)
             if !remaining.contains(where: { $0.proto == .sftp && $0.host == server.host && $0.port == server.port }) {
                 HostKeys.forget(host: server.host, port: server.port)
             }

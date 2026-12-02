@@ -8,6 +8,7 @@ A small file transfer client for the Mac (SwiftUI, macOS 14+): two columns, the 
 
 - **Two columns:** a folder on the Mac on the left, the folder on the server on the right. Dragging from left to right uploads, from right to left downloads; you can also drag from Finder into the server column. Dropping onto a folder puts everything inside it, otherwise into the folder shown. Double-click or Return opens a folder.
 - **External drives:** the drive menu in the Mac column lists the home folder, Desktop, Documents, Downloads and every attached drive (SSD, USB stick, memory card, network volume), kept up to date as drives are attached and removed; drives can be ejected from there too. The column title shows which drive you are on. When a drive is unplugged, the column returns to the connection's start folder or the home folder. On first access to an external drive, macOS asks once for permission ("Removable Volumes" or "Network Volumes"); if denied, it can be granted later under System Settings → Privacy & Security → Files and Folders → FileHub. If a connection's start folder is on an SSD that is not attached, the log says so and the column switches there as soon as the SSD is connected. Before downloading, FileHub checks that there is enough free space.
+- **Upload only changes:** "Nur Änderungen" (next to "Hochladen" in the Mac column, ⇧⌘U, or in the context menu) uploads only the files of the selection that are new or changed compared with the server; everything unchanged stays where it is. Select a whole folder's contents (⌘A) and click it after every build. Details under [Upload only changes](#upload-only-changes).
 - **Context menu:** right-click a file, several selected files or the free space below the list for the usual actions. Mac column: open, upload, show in Finder, copy path, rename, new folder, move to Trash. Server column: open, download, rename, change permissions, copy path, new folder, delete. A right-clicked row that is not selected becomes the selection, as in Finder.
 - **Server actions:** new folder, rename, permissions (the usual owner/group/others grid or the octal number; folders without their contents; the server column shows them as e.g. 644), delete (with confirmation; folders including their contents).
 - **Progress:** files and bytes done, speed and time left; the Dock icon shows the percentage and bounces once when a long transfer finishes in the background. The Mac does not go to sleep while a transfer is running.
@@ -22,6 +23,7 @@ A small file transfer client for the Mac (SwiftUI, macOS 14+): two columns, the 
 | ⌘N / ⌘E | New connection / edit connection |
 | ⌘R | Refresh both columns |
 | ⌘U / ⌘D | Upload / download selection |
+| ⇧⌘U | Upload only the new and changed files of the selection |
 | ⌘↓ / ⌘↑ | Open the selected folder / go to the parent folder |
 | ⇧⌘N | New folder |
 | ⌥⌘C | Copy the path of the selection (or of the folder shown) |
@@ -38,6 +40,19 @@ New folder, rename, copy path and delete act on the column clicked last; in a te
 - **Upload last** ("Zuletzt hochladen", per connection, default `dist/version.txt, sw.js`): these files go at the very end, so clients only report a new version once everything is in place.
 - **Private credentials are never uploaded:** `.ssh`, `.gnupg`, private SSH keys (`id_rsa`, `id_ed25519` …; public `.pub` files are still uploaded) and FileHub's own export files (`*.filehub`), even if a whole home folder is accidentally dragged into the server column. The log reports how many files were skipped.
 - File names are uploaded in NFC (as Linux servers expect). When downloading, the app rejects names containing `..`, `/`, control characters or characters that reverse the text direction (otherwise `invoice<U+202E>fdp.app` would appear to be a PDF); such names do not show up in the server column either.
+
+## Upload only changes
+
+"Nur Änderungen" applies the same upload rules as "Hochladen" (system files, "never upload", "upload last"), but first reads the target folder on the server and, below it, only the folders that are part of the selection (FTPS: one login per folder level). Then, per file:
+
+- **New:** not on the server → uploaded.
+- **Changed:** the size on the server differs → uploaded. With the same size, FileHub uses its upload records: for every file it uploads (with either button), it remembers size and modification date of the Mac file. If the Mac file has a different date than when it was last uploaded, it counts as changed, even if it got older (restored from a backup). This does not depend on the server's clock, time zone or how exactly its listing shows times.
+- **No record** (uploaded with another program or from another Mac): the dates decide. The Mac file counts as changed if it is more than 60 seconds newer than the file on the server (listings often show minutes only). This assumes the server lists in UTC (MLSD always does; LIST usually does) and its clock is about right.
+- **Unchanged:** skipped. The log says how many were new, changed and skipped, e.g. "Nur Änderungen nach /www: 2 neu, 1 geändert, 340 unverändert (12 MB) übersprungen", or "Alles aktuell – nichts hochgeladen."
+
+Folders are only created if they are missing. A folder under "Alte Daten beim Upload löschen" (e.g. `dist`) stays all or nothing: if a file in it is new or changed, a folder is missing or the server has a file there the Mac does not (an old build), it is replaced completely as with "Hochladen", so old and new files never mix; otherwise it is left alone ("Unverändert, nicht ersetzt: …"). Files on the server that no longer exist on the Mac are never deleted outside such folders. A server folder that cannot be read is uploaded completely.
+
+The records are kept per connection in `~/Library/Application Support/FileHub/uploads/` and only apply to the server they were made for: if the connection is changed to another host, user, port or protocol, they start empty. They are not exported (Mac dates only make sense on this Mac) and are removed together with the connection.
 
 ## Security
 
@@ -83,5 +98,6 @@ Before passing the app on, increase the version in `Resources/Info.plist` so old
 ## Data
 
 - `~/Library/Application Support/FileHub/servers.json` (connections without passwords) and `known_hosts`, both readable by the user only.
+- `~/Library/Application Support/FileHub/uploads/<connection>.json`: upload records for "Nur Änderungen" (server path, size and Mac modification date per uploaded file), readable by the user only.
 - Keychain: service "FileHub", account "Zugangsdaten".
 - `~/Library/Logs/FileHub.log`, rotated at 2 MB.

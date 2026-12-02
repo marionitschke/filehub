@@ -81,6 +81,8 @@ struct UploadPlan {
         let local: URL
         let remote: String
         let size: Int64
+        /// Modification date on the Mac, for "Nur Änderungen hochladen".
+        var modified: Date? = nil
     }
 
     var files: [File] = []
@@ -110,7 +112,8 @@ struct UploadPlan {
                       uploadLast: PathPatterns, replace: PathPatterns) -> UploadPlan {
         var plan = UploadPlan()
         let single = items.count == 1
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey,
+                                         .contentModificationDateKey]
 
         func visit(_ url: URL, remoteParent: String, relative: [String], insideReplaced: Bool) {
             let name = url.lastPathComponent
@@ -154,7 +157,8 @@ struct UploadPlan {
                     visit(child, remoteParent: remote, relative: path, insideReplaced: replaced)
                 }
             } else if values.isRegularFile == true {
-                plan.files.append(File(local: url, remote: remote, size: Int64(values.fileSize ?? 0)))
+                plan.files.append(File(local: url, remote: remote, size: Int64(values.fileSize ?? 0),
+                                       modified: values.contentModificationDate))
             } else {
                 plan.unreadable.append(url.path)
             }

@@ -210,6 +210,74 @@ enum Integration {
         try? HostKeys.importText(saved)
     }
 
+    /// "Nur Änderungen hochladen" against the real server: first everything, then nothing, then only
+    /// what changed; dist only when something in it differs. Dates come from the server's listing.
+    static func onlyChanges(_ client: RemoteClient, base: String, label: String) throws {
+        let cancel = Cancellation()
+        let target = base + "/abgleich"
+        try client.makeDirectory(target, cancel: cancel)
+        let local = Checks.temp("abgleich")
+        defer {
+            try? FileManager.default.removeItem(at: local)
+            UploadRecords.forget(client.profile.id)
+        }
+        let texts = ["index.html": "<h1>", "css/a.css": "a{}", "dist/app.js": "app()", "dist/version.txt": "v1"]
+        for (name, text) in texts {
+            Checks.write(text, local.appendingPathComponent(name))
+            // Saved a little before the upload, as in real life.
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-5)],
+                                                  ofItemAtPath: local.appendingPathComponent(name).path)
+        }
+        func compare(records: Bool = true) throws -> (UploadPlan, Sync.RemoteIndex, Sync.Outcome) {
+            let items = try FileManager.default.contentsOfDirectory(at: local, includingPropertiesForKeys: nil)
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let plan = UploadPlan.build(items: items, into: target, neverUpload: PathPatterns(""),
+                                        uploadLast: PathPatterns("dist/version.txt"), replace: PathPatterns("dist"))
+            let index = try Sync.scan(plan, target: target, client: client, cancel: cancel)
+            return (plan, index, Sync.compare(plan, with: index, records: records ? UploadRecords.load(client.profile) : [:]))
+        }
+        func sync() throws -> Sync.Outcome {
+            let (_, index, outcome) = try compare()
+            guard !outcome.isEmpty else { return outcome }
+            let report = try Transfers.upload(outcome.plan, replacing: outcome.replacing, client: client, cancel: cancel) { _ in }
+            try UploadRecords.update(client.profile, uploaded: outcome.plan.files, replaced: report.replaced, index: index)
+            return outcome
+        }
+
+        let first = try sync()
+        check(first.new == 4 && first.plan.files.count == 4 && first.replacing.isEmpty && first.plan.directories.count == 2,
+              "\(label): Nur Änderungen – anfangs alles neu", first.summary)
+        let second = try sync()
+        check(second.isEmpty && second.unchanged == 4 && second.keptRoots == [target + "/dist"],
+              "\(label): Nur Änderungen – danach nichts", second.summary)
+        let byDate = try compare(records: false).2
+        check(byDate.isEmpty, "\(label): Nur Änderungen – ohne Gedächtnis nach Datum des Servers", byDate.summary)
+
+        // Same size, new content: only this file goes up.
+        Checks.write("b{}", local.appendingPathComponent("css/a.css"))
+        let third = try sync()
+        check(third.plan.files.map(\.remote) == [target + "/css/a.css"] && third.changed == 1 && third.replacing.isEmpty,
+              "\(label): Nur Änderungen – nur die bearbeitete Datei", "\(third.plan.files.map(\.remote))")
+        let back = local.appendingPathComponent("zurück.css")
+        try client.download([DownloadPlan.File(remote: target + "/css/a.css", local: back, size: nil)], cancel: cancel) { _ in }
+        check((try? String(contentsOf: back, encoding: .utf8)) == "b{}", "\(label): Nur Änderungen – neuer Inhalt auf dem Server")
+        try? FileManager.default.removeItem(at: back)
+
+        // An old file in dist on the server: dist is replaced completely, the old file disappears.
+        let stale = Checks.temp("abgleich-alt")
+        Checks.write("alt", stale.appendingPathComponent("alt.js"))
+        try client.upload([UploadPlan.File(local: stale.appendingPathComponent("alt.js"), remote: target + "/dist/alt.js", size: 3)],
+                          directories: [], cancel: cancel) { _ in }
+        try? FileManager.default.removeItem(at: stale)
+        let fourth = try sync()
+        check(fourth.replacing.map(\.root) == [target + "/dist"] && fourth.plan.files.count == 2 && fourth.resent == 2,
+              "\(label): Nur Änderungen – dist mit alter Datei ersetzt", fourth.summary)
+        check(try client.list(target + "/dist", cancel: cancel).map(\.name).sorted() == ["app.js", "version.txt"],
+              "\(label): Nur Änderungen – alte Datei in dist weg")
+        let fifth = try sync()
+        check(fifth.isEmpty, "\(label): Nur Änderungen – danach wieder nichts", fifth.summary)
+    }
+
     static func exercise(_ client: RemoteClient, label: String) {
         let cancel = Cancellation()
         defer { client.disconnect() }
@@ -345,6 +413,8 @@ enum Integration {
                       "\(label): Mac-Pfad mit Zeilenumbruch", error.localizedDescription)
             }
             try? FileManager.default.removeItem(at: odd)
+
+            try onlyChanges(client, base: base, label: label)
 
             // Clean up
             let deleted = try client.deleteRecursively([RemoteEntry(name: RemotePath.name(base), path: base, kind: .directory)],

@@ -131,6 +131,7 @@ enum Checks {
         check(PathPatterns(" , ").isEmpty, "Leere Muster")
 
         uploadPlan()
+        onlyChanges()
         escaping()
         validation()
         crypto()
@@ -335,6 +336,175 @@ enum Checks {
         check(job.current == "www/sw.js" && job.detail == "1 von 2", "Anzeige: gerade übertragene Datei")
         job.step(2, labels: labels)
         check(job.current.isEmpty && job.done == 2, "Anzeige: fertig ohne Datei")
+    }
+
+    /// Server folders in memory for "Nur Änderungen hochladen"; counts listMany calls (= FTPS logins).
+    final class TreeClient: RemoteClient, @unchecked Sendable {
+        var profile = ServerProfile()
+        var tree: [String: [RemoteEntry]] = [:]
+        var denied: Set<String> = []
+        var calls = 0
+        func connect(cancel: Cancellation) throws -> ConnectionInfo { ConnectionInfo(summary: "", details: [], home: "/") }
+        func list(_ path: String, cancel: Cancellation) throws -> [RemoteEntry] {
+            if denied.contains(path) { throw RemoteError("Ordner lesen: Kein Zugriff.") }
+            guard let entries = tree[path] else { throw RemoteError("Ordner lesen: Nicht gefunden.") }
+            return entries
+        }
+        func listMany(_ paths: [String], cancel: Cancellation) throws -> [String: Result<[RemoteEntry], RemoteError>] {
+            calls += 1
+            var results: [String: Result<[RemoteEntry], RemoteError>] = [:]
+            for path in paths {
+                do { results[path] = .success(try list(path, cancel: cancel)) } catch let error as RemoteError { results[path] = .failure(error) }
+            }
+            return results
+        }
+        func makeDirectory(_ path: String, cancel: Cancellation) throws {}
+        func rename(_ from: String, to: String, cancel: Cancellation) throws {}
+        func changeMode(_ paths: [String], to mode: Int, cancel: Cancellation) throws {}
+        func delete(files: [String], directories: [String], ignoreErrors: Bool, cancel: Cancellation) throws {}
+        func upload(_ files: [UploadPlan.File], directories: [String], last: Int, cancel: Cancellation, progress: @escaping (Int) -> Void) throws {}
+        func download(_ files: [DownloadPlan.File], cancel: Cancellation, progress: @escaping (Int) -> Void) throws {}
+        func disconnect() {}
+    }
+
+    static func onlyChanges() {
+        let edited = Date(timeIntervalSince1970: 1_790_000_000)
+        let file = UploadPlan.File(local: URL(fileURLWithPath: "/tmp/a.css"), remote: "/www/a.css", size: 10, modified: edited)
+        func remote(_ size: Int64?, _ offset: TimeInterval?, kind: RemoteEntry.Kind = .file) -> RemoteEntry {
+            RemoteEntry(name: "a.css", path: "/www/a.css", kind: kind, size: size, modified: offset.map { edited.addingTimeInterval($0) })
+        }
+        let same = UploadRecords.Entry(size: 10, modified: edited.timeIntervalSince1970)
+        let touched = UploadRecords.Entry(size: 10, modified: edited.timeIntervalSince1970 - 5)
+        check(Sync.state(file, remote: nil, record: nil) == .new, "Abgleich: fehlt auf dem Server → neu")
+        check(Sync.state(file, remote: remote(11, 600), record: same) == .changed, "Abgleich: andere Größe → geändert")
+        check(Sync.state(file, remote: remote(nil, nil, kind: .directory), record: nil) == .changed, "Abgleich: Ordner statt Datei → geändert")
+        check(Sync.state(file, remote: remote(10, -3600), record: same) == .unchanged,
+              "Abgleich: laut Upload-Gedächtnis unverändert, auch wenn die Server-Uhr nachgeht")
+        check(Sync.state(file, remote: remote(10, 3600), record: touched) == .changed,
+              "Abgleich: seit dem letzten Hochladen bearbeitet, gleiche Größe → geändert")
+        check(Sync.state(file, remote: remote(10, 30), record: nil) == .unchanged, "Abgleich ohne Gedächtnis: Server neuer → unverändert")
+        check(Sync.state(file, remote: remote(10, -30), record: nil) == .unchanged,
+              "Abgleich ohne Gedächtnis: Liste nur minutengenau → unverändert")
+        check(Sync.state(file, remote: remote(10, -120), record: nil) == .changed, "Abgleich ohne Gedächtnis: Mac neuer → geändert")
+        check(Sync.state(file, remote: remote(10, nil), record: nil) == .changed, "Abgleich ohne Datum: lieber hochladen")
+        check(Sync.state(file, remote: remote(nil, 600), record: same) == .unchanged, "Abgleich: Liste ohne Größe, Gedächtnis passt")
+
+        // A web project whose contents go to /www, compared with a server in memory.
+        let site = temp("abgleich")
+        for (name, text) in ["index.html": "<h1>", "css/a.css": "a{}", "css/b.css": "b{color:red}", "dist/app.js": "app()",
+                             "dist/version.txt": "v1", "neu.txt": "neu"] {
+            write(text, site.appendingPathComponent(name))
+            try? FileManager.default.setAttributes([.modificationDate: edited], ofItemAtPath: site.appendingPathComponent(name).path)
+        }
+        try? FileManager.default.createDirectory(at: site.appendingPathComponent("bilder"), withIntermediateDirectories: true)
+        let items = ((try? FileManager.default.contentsOfDirectory(at: site, includingPropertiesForKeys: nil)) ?? []).sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let plan = UploadPlan.build(items: items, into: "/www", neverUpload: PathPatterns(""),
+                                    uploadLast: PathPatterns("dist/version.txt"), replace: PathPatterns("dist"))
+        check(plan.files.allSatisfy { $0.modified == edited }, "Plan: Änderungsdatum der Mac-Dateien")
+        func entry(_ path: String, _ size: Int64? = nil, directory: Bool = false, at date: Date = edited) -> RemoteEntry {
+            RemoteEntry(name: RemotePath.name(path), path: path, kind: directory ? .directory : .file, size: size,
+                        modified: directory ? nil : date)
+        }
+        let client = TreeClient()
+        client.tree = [
+            "/www": [entry("/www/index.html", 4), entry("/www/css", directory: true), entry("/www/dist", directory: true),
+                     entry("/www/alt.txt", 3), entry("/www/archiv", directory: true)],
+            "/www/css": [entry("/www/css/a.css", 3), entry("/www/css/b.css", 4)],
+            "/www/dist": [entry("/www/dist/app.js", 5), entry("/www/dist/version.txt", 2)],
+            "/www/archiv": [entry("/www/archiv/x.zip", 1)],
+        ]
+        var records: UploadRecords.Table = [:]
+        for file in plan.files { records[file.remote] = UploadRecords.Entry(size: file.size, modified: edited.timeIntervalSince1970) }
+        func run(_ records: UploadRecords.Table = records) -> (Sync.RemoteIndex, Sync.Outcome)? {
+            client.calls = 0
+            guard let index = try? Sync.scan(plan, target: "/www", client: client, cancel: Cancellation()) else { return nil }
+            return (index, Sync.compare(plan, with: index, records: records))
+        }
+        if case let (index, outcome)? = run() {
+            check(client.calls == 2 && !index.isListed("/www/archiv"), "Abgleich: nur Ordner aus der Auswahl gelesen, je Ebene einmal",
+                  "\(client.calls) Aufrufe")
+            check(outcome.plan.files.map(\.remote) == ["/www/css/b.css", "/www/neu.txt"], "Abgleich: nur neue und geänderte Dateien",
+                  "\(outcome.plan.files.map(\.remote))")
+            check(outcome.new == 1 && outcome.changed == 1 && outcome.unchanged == 4 && outcome.unchangedBytes == 14,
+                  "Abgleich: gezählt", outcome.summary)
+            check(outcome.plan.directories == ["/www/bilder"], "Abgleich: nur fehlende Ordner anlegen", "\(outcome.plan.directories)")
+            check(outcome.replacing.isEmpty && outcome.keptRoots == ["/www/dist"] && outcome.plan.lastCount == 0,
+                  "Abgleich: unverändertes dist bleibt stehen")
+        } else {
+            check(false, "Abgleich: Server lesen")
+        }
+
+        // Everything up to date: nothing to do.
+        client.tree["/www"]?.append(entry("/www/neu.txt", 3))
+        client.tree["/www/css"] = [entry("/www/css/a.css", 3), entry("/www/css/b.css", 12)]
+        client.tree["/www/bilder"] = []
+        client.tree["/www"]?.append(entry("/www/bilder", directory: true))
+        check(run().map { $0.1.isEmpty && $0.1.unchanged == 6 } == true, "Abgleich: alles aktuell, nichts hochzuladen")
+
+        // An old file in dist on the server: dist is replaced as a whole, version.txt still last.
+        client.tree["/www/dist"]?.append(entry("/www/dist/alt.js", 9))
+        if case let (_, outcome)? = run() {
+            check(outcome.replacing.map(\.root) == ["/www/dist"] && outcome.replacing.first?.files.count == 3
+                  && outcome.plan.replaceDirectories == ["/www/dist"],
+                  "Abgleich: dist mit alter Datei wird ersetzt", "\(outcome.replacing)")
+            check(outcome.plan.files.map(\.remote) == ["/www/dist/app.js", "/www/dist/version.txt"] && outcome.plan.lastCount == 1
+                  && outcome.resent == 2 && outcome.plan.directories == ["/www/dist"],
+                  "Abgleich: ersetztes dist komplett hochgeladen, version.txt zuletzt", "\(outcome.plan.files.map(\.remote))")
+        } else {
+            check(false, "Abgleich: dist mit alter Datei", "Server nicht gelesen")
+        }
+        client.tree["/www/dist"] = [entry("/www/dist/app.js", 5), entry("/www/dist/version.txt", 2)]
+        var edits = records
+        edits["/www/dist/app.js"] = UploadRecords.Entry(size: 5, modified: edited.timeIntervalSince1970 - 60)
+        check(run(edits).map { $0.1.replacing.map(\.root) == ["/www/dist"] && $0.1.changed == 1 && $0.1.resent == 1 } == true,
+              "Abgleich: geänderte Datei in dist ersetzt dist")
+
+        // Without records: dates decide (server newer = already uploaded).
+        check(run([:]).map { $0.1.isEmpty } == true, "Abgleich ohne Gedächtnis: Server-Datum entscheidet")
+        client.tree["/www/css"] = [entry("/www/css/a.css", 3, at: edited.addingTimeInterval(-3600)), entry("/www/css/b.css", 12)]
+        check(run([:]).map { $0.1.plan.files.map(\.remote) == ["/www/css/a.css"] } == true, "Abgleich ohne Gedächtnis: Mac neuer → hoch")
+
+        // Unreadable folder: everything in it goes up. Unreadable below dist: stop, dist could not be deleted.
+        client.denied = ["/www/css"]
+        if case let (index, outcome)? = run() {
+            check(index.unreadable == ["/www/css"] && outcome.plan.files.map(\.remote) == ["/www/css/a.css", "/www/css/b.css"],
+                  "Abgleich: nicht lesbarer Ordner wird komplett hochgeladen")
+        } else {
+            check(false, "Abgleich: nicht lesbarer Ordner", "Abgleich abgebrochen")
+        }
+        client.denied = ["/www/dist/sub"]
+        client.tree["/www/dist"]?.append(entry("/www/dist/sub", directory: true))
+        check(run() == nil, "Abgleich: unlesbarer Ordner in dist bricht ab")
+        client.denied = []
+        try? FileManager.default.removeItem(at: site)
+
+        // Upload records: per connection and server, replaced folders and deleted files forgotten.
+        var profile = ServerProfile()
+        profile.host = "example.org"
+        profile.user = "web"
+        let first = UploadPlan.File(local: URL(fileURLWithPath: "/tmp/x"), remote: "/www/dist/app.1.js", size: 3, modified: edited)
+        let second = UploadPlan.File(local: URL(fileURLWithPath: "/tmp/y"), remote: "/www/index.html", size: 4, modified: edited)
+        let gone = UploadPlan.File(local: URL(fileURLWithPath: "/tmp/z"), remote: "/www/weg.html", size: 1, modified: edited)
+        do {
+            try UploadRecords.update(profile, uploaded: [first, second, gone], replaced: [])
+            check(UploadRecords.load(profile).count == 3 && UploadRecords.load(profile)["/www/index.html"]?.matches(second) == true,
+                  "Upload-Gedächtnis: gespeichert")
+            var index = Sync.RemoteIndex()
+            index.add("/www", [entry("/www/index.html", 4)])
+            let renamed = UploadPlan.File(local: first.local, remote: "/www/dist/app.2.js", size: 3, modified: edited)
+            try UploadRecords.update(profile, uploaded: [renamed], replaced: ["/www/dist"], index: index)
+            check(Set(UploadRecords.load(profile).keys) == ["/www/index.html", "/www/dist/app.2.js"],
+                  "Upload-Gedächtnis: ersetzte und gelöschte Dateien vergessen", "\(UploadRecords.load(profile).keys.sorted())")
+            let mode = (try? FileManager.default.attributesOfItem(atPath: UploadRecords.file(profile.id).path)[.posixPermissions] as? Int) ?? 0
+            check(mode == 0o600, "Upload-Gedächtnis: nur für den Benutzer lesbar", String(mode, radix: 8))
+            var moved = profile
+            moved.host = "andere.example.org"
+            check(UploadRecords.load(moved).isEmpty, "Upload-Gedächtnis: anderer Server beginnt leer")
+            UploadRecords.forget(profile.id)
+            check(UploadRecords.load(profile).isEmpty, "Upload-Gedächtnis: mit der Verbindung gelöscht")
+        } catch {
+            check(false, "Upload-Gedächtnis", error.localizedDescription)
+        }
     }
 
     static func places() {

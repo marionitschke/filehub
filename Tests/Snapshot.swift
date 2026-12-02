@@ -163,6 +163,17 @@ enum Snapshot {
         report(await waitFor(10) { model.remotePath == home + "/site/dist" && !model.remoteRows.isEmpty }
                && model.remoteRows.map(\.name) == ["app.js"], "altes dist ohne Rückfrage ersetzt: \(model.remoteRows.map(\.name))")
         report(model.log.contains { $0.text == "Vorher gelöscht: \(home)/site/dist (1 Datei)" }, "Löschen von dist im Protokoll")
+        // "Nur Änderungen": right after the upload nothing; after editing index.html only that file.
+        model.upload([fixture.appendingPathComponent("site")], into: home, onlyChanges: true)
+        _ = await waitFor(2) { model.job != nil }
+        report(await waitFor(30) { model.job == nil } && model.log.last?.text == "Alles aktuell – nichts hochgeladen.",
+               "Nur Änderungen: alles aktuell (\(model.log.last?.text ?? ""))")
+        try? "<h1>Hallo Welt</h1>\n".write(to: fixture.appendingPathComponent("site/index.html"), atomically: true, encoding: .utf8)
+        model.upload([fixture.appendingPathComponent("site")], into: home, onlyChanges: true)
+        _ = await waitFor(2) { model.job != nil }
+        report(await waitFor(30) { model.job == nil } && model.log.contains { $0.text.hasPrefix("Hochgeladen: 1 Datei (") }
+               && model.log.contains { $0.text.hasPrefix("Nur Änderungen nach \(home): 0 neu, 1 geändert, 2 unverändert") },
+               "Nur Änderungen: nur index.html hochgeladen")
         model.openRemote(FileRow(id: home + "/site", name: "site", isDirectory: true, isLink: false, size: nil, modified: nil))
         _ = await waitFor(10) { model.remotePath == home + "/site" && model.remoteRows.contains { $0.name == "dist" } }
         let downloads = fixture.appendingPathComponent("zurück")
